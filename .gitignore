@@ -1,0 +1,17 @@
+/bin/
+/dist/
+/sessions/
+config.toml
+*.local.toml
+*.exe
+*.test
+*.out
+*.prof
+coverage.*
+go.work
+go.work.sum
+tags
+*.swp
+*.swo
+*~
+.env
