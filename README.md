@@ -1,5 +1,8 @@
 # tomlrig
 
+[![ci](https://github.com/mesotron-dev/tomlrig/actions/workflows/ci.yml/badge.svg?branch=trunk)](https://github.com/mesotron-dev/tomlrig/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/mesotron-dev/tomlrig.svg)](https://pkg.go.dev/github.com/mesotron-dev/tomlrig)
+
 `tomlrig` parses a strict, fail-closed subset of TOML v1.0.0 into typed Go 1.27+ values with zero external dependencies and no struct-tag reflection.
 
 ## Installation
