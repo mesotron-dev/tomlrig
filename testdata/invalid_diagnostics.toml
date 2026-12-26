@@ -1,0 +1,10 @@
+# Exercises deterministic multi-error reporting in VerifyExhausted.
+service = "   "
+listen_port = "not-an-int"
+extra_root_key = true
+
+[storage]
+data_dir = 404
+
+[deprecated_table]
+legacy = "true"

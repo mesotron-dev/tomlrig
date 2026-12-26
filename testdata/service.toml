@@ -1,0 +1,23 @@
+# Reference service config for tomlrig fixture tests.
+service = "mesotron-relay"
+listen_port = 9_442
+tls_enabled = true
+allowed_origins = [
+  "https://mesotron.dev",
+  'https://pkg.mesotron.dev', # inline comment
+]
+
+[storage]
+data_dir = "~/var/lib/mesotron"
+spool_dir = "/var/spool//mesotron/"
+
+[profiles]
+active = "prod"
+
+[profiles.prod]
+upstream = "127.0.0.1:8080"
+retries = 3
+
+[profiles.staging]
+upstream = "127.0.0.1:18080"
+retries = 1
