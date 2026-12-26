@@ -1,21 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Package tomlrig parses a deliberately small, fail-closed subset of TOML
-// v1.0.0 into typed values without struct-tag reflection.
+// Package tomlrig parses a strict subset of TOML v1.0.0 for application
+// configuration without external dependencies or struct-tag reflection.
 //
-// Any construct outside the supported subset, unknown key, or type mismatch is
-// reported as an error rather than ignored.
+// Supported constructs are comments (#), [table] and dotted [parent.child]
+// headers, bare keys (ASCII letters, digits, '_', and '-'), basic ("...") and
+// literal ('...') single-line strings, booleans, 64-bit signed decimal
+// integers with optional '_' digit separators, and single- or multi-line
+// string arrays. Duplicate keys, duplicate table headers, and key/table name
+// collisions are rejected.
 //
-// Supported: comments, [section] and dotted bare-key tables, basic and literal
-// strings (with optional lazy '~' home expansion via [Section.Path] and
-// [Section.RequiredPath]), decimal int64 values with '_' digit separators,
-// booleans, and one-dimensional arrays of strings.
+// Callers read typed values through [Document] and [Section] accessors and
+// finish by calling [Document.VerifyExhausted] to report any type mismatches,
+// missing required values, home-directory expansion errors, or unconsumed
+// tables and keys. Syntax and size-limit failures return [*ParseError] values
+// matching [ErrSyntax] or [ErrTooLarge] via [errors.Is] (and inspectable via
+// [errors.As] or [errors.AsType]), while underlying filesystem or [io.Reader]
+// I/O errors are returned without [*ParseError]. Validation failures return
+// joined [*ValidationError] values matching [ErrTypeMismatch],
+// [ErrMissingRequired], [ErrHomeDir], [ErrUnknownTable], or [ErrUnknownKey].
 //
-// Everything else is rejected: arrays of tables, inline tables, multiline
-// strings, floats, non-decimal integers, and datetimes. Every accepted document
-// is valid TOML v1.0.0.
-//
-// Call [Document.VerifyExhausted] after reading expected fields to reject
-// unknown tables or keys, missing required fields, and type mismatches with
-// deterministic source:line errors.
+// Defining a dotted table such as [profiles.prod] does not implicitly create
+// its parent [profiles] for [Document.Table], though [Document.Subtables]
+// still discovers "prod" under "profiles". Neither [Document] nor [Section] is
+// safe for concurrent use across goroutines without external synchronization.
 package tomlrig
