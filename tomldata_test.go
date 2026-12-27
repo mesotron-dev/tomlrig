@@ -7,105 +7,144 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/mesotron-dev/tomlrig"
 )
 
+type serviceFixtureConfig struct {
+	Service        string
+	DataDir        string
+	SpoolDir       string
+	ActiveProfile  string
+	AllowedOrigins []string
+	Profiles       map[string]profileFixtureConfig
+	ListenPort     int64
+	TLSEnabled     bool
+}
+
+type profileFixtureConfig struct {
+	Upstream string
+	Retries  int64
+}
+
+func decodeServiceFixture(doc *tomlrig.Document) serviceFixtureConfig {
+	root := doc.Root()
+	cfg := serviceFixtureConfig{
+		Service:        root.RequiredStr("service"),
+		ListenPort:     root.RequiredInt("listen_port"),
+		TLSEnabled:     root.RequiredBool("tls_enabled"),
+		AllowedOrigins: root.RequiredStrSlice("allowed_origins"),
+		Profiles:       make(map[string]profileFixtureConfig),
+	}
+	if storage, ok := doc.Table("storage"); ok {
+		cfg.DataDir = storage.RequiredStr("data_dir")
+		cfg.SpoolDir = storage.RequiredStr("spool_dir")
+	}
+	if profiles, ok := doc.Table("profiles"); ok {
+		cfg.ActiveProfile = profiles.RequiredStr("active")
+	}
+	for _, name := range doc.Subtables("profiles") {
+		if p, ok := doc.Table("profiles." + name); ok {
+			cfg.Profiles[name] = profileFixtureConfig{
+				Upstream: p.RequiredStr("upstream"),
+				Retries:  p.RequiredInt("retries"),
+			}
+		}
+	}
+	return cfg
+}
+
 func TestTestdataServiceFixture(t *testing.T) {
 	t.Parallel()
 
-	// 1. Direct path ingress via tomlrig.Open.
+	// 1. Direct path ingress via tomlrig.Open + tomlrig.Decode.
 	openDoc, err := tomlrig.Open(filepath.Join("testdata", "service.toml"))
 	if err != nil {
 		t.Fatalf("Open(testdata/service.toml): %v", err)
 	}
-	if got := openDoc.Root().RequiredStr("service"); got != "mesotron-relay" {
-		t.Fatalf("service = %q, want %q", got, "mesotron-relay")
+	openCfg, err := tomlrig.Decode(openDoc, decodeServiceFixture)
+	if err != nil {
+		t.Fatalf("Decode(testdata/service.toml): %v", err)
 	}
+	assertServiceConfig(t, openCfg)
 
-	// 2. Confined directory ingress via os.OpenRoot + tomlrig.Parse.
+	// 2. Confined directory ingress via (*os.Root).FS() + tomlrig.OpenFS.
 	tdRoot, err := os.OpenRoot("testdata")
 	if err != nil {
 		t.Fatalf("os.OpenRoot(testdata): %v", err)
 	}
 	defer tdRoot.Close()
 
-	f, err := tdRoot.Open("service.toml")
+	doc, err := tomlrig.OpenFS(tdRoot.FS(), "service.toml")
 	if err != nil {
-		t.Fatalf("tdRoot.Open(service.toml): %v", err)
+		t.Fatalf("OpenFS(service.toml): %v", err)
 	}
-	defer f.Close()
-
-	doc, err := tomlrig.Parse("service.toml", "/home/forge", f)
+	if doc.Source() != "service.toml" {
+		t.Fatalf("Source() = %q, want %q", doc.Source(), "service.toml")
+	}
+	wantTables := []string{"profiles", "profiles.prod", "profiles.staging", "storage"}
+	if got := doc.Tables(); !slices.Equal(got, wantTables) {
+		t.Fatalf("Tables() = %#v, want %#v", got, wantTables)
+	}
+	if got := doc.Subtables(""); !slices.Equal(got, []string{"profiles", "storage"}) {
+		t.Fatalf("Subtables(\"\") = %#v", got)
+	}
+	fsCfg, err := tomlrig.Decode(doc, decodeServiceFixture)
 	if err != nil {
-		t.Fatalf("Parse(service.toml): %v", err)
+		t.Fatalf("Decode(OpenFS service.toml): %v", err)
 	}
-	assertServiceFixture(t, doc)
+	assertServiceConfig(t, fsCfg)
 
-	// 3. CRLF invariance check on the same fixture payload.
+	// 3. CRLF invariance check on the same fixture payload via tomlrig.Parse.
 	raw, err := tdRoot.ReadFile("service.toml")
 	if err != nil {
 		t.Fatalf("tdRoot.ReadFile(service.toml): %v", err)
 	}
 	crlfBytes := bytes.ReplaceAll(raw, []byte("\n"), []byte("\r\n"))
-	crlfDoc, err := tomlrig.Parse("service.toml", "/home/forge", bytes.NewReader(crlfBytes))
+	crlfDoc, err := tomlrig.Parse("service.toml", bytes.NewReader(crlfBytes))
 	if err != nil {
 		t.Fatalf("Parse(CRLF service.toml): %v", err)
 	}
-	assertServiceFixture(t, crlfDoc)
+	crlfCfg, err := tomlrig.Decode(crlfDoc, decodeServiceFixture)
+	if err != nil {
+		t.Fatalf("Decode(CRLF service.toml): %v", err)
+	}
+	assertServiceConfig(t, crlfCfg)
 }
 
-func assertServiceFixture(t *testing.T, doc *tomlrig.Document) {
+func assertServiceConfig(t *testing.T, cfg serviceFixtureConfig) {
 	t.Helper()
 
-	root := doc.Root()
-	if got := root.RequiredStr("service"); got != "mesotron-relay" {
-		t.Fatalf("service = %q", got)
+	if cfg.Service != "mesotron-relay" {
+		t.Fatalf("Service = %q, want %q", cfg.Service, "mesotron-relay")
 	}
-	if got := root.Int("listen_port", 0); got != 9442 {
-		t.Fatalf("listen_port = %d, want 9442", got)
+	if cfg.ListenPort != 9442 {
+		t.Fatalf("ListenPort = %d, want 9442", cfg.ListenPort)
 	}
-	if !root.Bool("tls_enabled", false) {
-		t.Fatal("tls_enabled = false, want true")
+	if !cfg.TLSEnabled {
+		t.Fatal("TLSEnabled = false, want true")
 	}
 	wantOrigins := []string{"https://mesotron.dev", "https://pkg.mesotron.dev"}
-	if got := root.StrSlice("allowed_origins", nil); !reflect.DeepEqual(got, wantOrigins) {
-		t.Fatalf("allowed_origins = %#v, want %#v", got, wantOrigins)
+	if !slices.Equal(cfg.AllowedOrigins, wantOrigins) {
+		t.Fatalf("AllowedOrigins = %#v, want %#v", cfg.AllowedOrigins, wantOrigins)
 	}
-
-	storage, ok := doc.Table("storage")
-	if !ok {
-		t.Fatal("missing [storage] table")
+	if cfg.DataDir != "/var/lib/mesotron" {
+		t.Fatalf("DataDir = %q, want /var/lib/mesotron", cfg.DataDir)
 	}
-	if got := storage.RequiredPath("data_dir"); got != filepath.Clean("/home/forge/var/lib/mesotron") {
-		t.Fatalf("data_dir = %q", got)
+	if cfg.SpoolDir != "/var/spool/mesotron" {
+		t.Fatalf("SpoolDir = %q, want /var/spool/mesotron", cfg.SpoolDir)
 	}
-	if got := storage.RequiredPath("spool_dir"); got != filepath.Clean("/var/spool/mesotron") {
-		t.Fatalf("spool_dir = %q", got)
+	if cfg.ActiveProfile != "prod" {
+		t.Fatalf("ActiveProfile = %q, want prod", cfg.ActiveProfile)
 	}
-
-	profiles, ok := doc.Table("profiles")
-	if !ok || profiles.RequiredStr("active") != "prod" {
-		t.Fatal("unexpected [profiles] active value")
+	if cfg.Profiles["prod"] != (profileFixtureConfig{Upstream: "127.0.0.1:8080", Retries: 3}) {
+		t.Fatalf("Profiles[prod] = %+v", cfg.Profiles["prod"])
 	}
-	subs := doc.Subtables("profiles")
-	if !reflect.DeepEqual(subs, []string{"prod", "staging"}) {
-		t.Fatalf("Subtables(profiles) = %#v", subs)
-	}
-	for _, name := range subs {
-		p, exists := doc.Table("profiles." + name)
-		if !exists {
-			t.Fatalf("missing profile %q", name)
-		}
-		_ = p.RequiredStr("upstream")
-		_ = p.Int("retries", 0)
-	}
-
-	if err := doc.VerifyExhausted(); err != nil {
-		t.Fatalf("VerifyExhausted: %v", err)
+	if cfg.Profiles["staging"] != (profileFixtureConfig{Upstream: "127.0.0.1:18080", Retries: 1}) {
+		t.Fatalf("Profiles[staging] = %+v", cfg.Profiles["staging"])
 	}
 }
 
@@ -118,15 +157,9 @@ func TestTestdataDiagnosticsFixture(t *testing.T) {
 	}
 	defer tdRoot.Close()
 
-	f, err := tdRoot.Open("invalid_diagnostics.toml")
+	doc, err := tomlrig.OpenFS(tdRoot.FS(), "invalid_diagnostics.toml")
 	if err != nil {
-		t.Fatalf("tdRoot.Open(invalid_diagnostics.toml): %v", err)
-	}
-	defer f.Close()
-
-	doc, err := tomlrig.Parse("invalid_diagnostics.toml", "/home/forge", f)
-	if err != nil {
-		t.Fatalf("Parse(invalid_diagnostics.toml): %v", err)
+		t.Fatalf("OpenFS(invalid_diagnostics.toml): %v", err)
 	}
 
 	root := doc.Root()
@@ -135,7 +168,7 @@ func TestTestdataDiagnosticsFixture(t *testing.T) {
 	_ = root.RequiredStr("missing_token")
 
 	if storage, ok := doc.Table("storage"); ok {
-		_ = storage.RequiredPath("data_dir")
+		_ = storage.RequiredStr("data_dir")
 	}
 
 	vErr := doc.VerifyExhausted()
@@ -144,6 +177,7 @@ func TestTestdataDiagnosticsFixture(t *testing.T) {
 	}
 
 	for _, sentinel := range []error{
+		tomlrig.ErrConfig,
 		tomlrig.ErrMissingRequired,
 		tomlrig.ErrTypeMismatch,
 		tomlrig.ErrUnknownTable,
@@ -159,8 +193,8 @@ func TestTestdataDiagnosticsFixture(t *testing.T) {
 		`invalid_diagnostics.toml:3 (listen_port): expected integer`,
 		`invalid_diagnostics.toml (missing_token): required non-empty string missing`,
 		`invalid_diagnostics.toml:7 (storage.data_dir): expected string`,
-		`invalid_diagnostics.toml:9: unknown configuration table [deprecated_table]`,
 		`invalid_diagnostics.toml:4: unknown configuration key "extra_root_key"`,
+		`invalid_diagnostics.toml:9: unknown configuration table [deprecated_table]`,
 	}
 	got := vErr.Error()
 	for _, want := range wantLines {

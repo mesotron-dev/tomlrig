@@ -8,8 +8,8 @@ allowed_origins = [
 ]
 
 [storage]
-data_dir = "~/var/lib/mesotron"
-spool_dir = "/var/spool//mesotron/"
+data_dir = "/var/lib/mesotron"
+spool_dir = "/var/spool/mesotron"
 
 [profiles]
 active = "prod"
