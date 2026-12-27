@@ -3,13 +3,18 @@
 package tomlrig
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
+
+const smallScopeThreshold = 16
 
 func syntaxErr(source string, line int, key, msg string) error {
 	return &ParseError{
@@ -38,42 +43,52 @@ func (s *lineScanner) next() (line string, hasLF, ok bool) {
 }
 
 type parser struct {
-	doc                 *Document
+	entries             []entry
+	tables              []tableSlot
+	source              string
+	seenKeys            map[string]struct{}
+	tableIdx            map[string]int
 	unopenedParents     map[string]struct{}
-	curTbl              *table
-	curName             string
 	sc                  lineScanner
+	curIdx              int
+	curStart            int
 	curHasPriorSubtable bool
 }
 
-func parse(source, home string, homeFn func() (string, error), r io.Reader) (*Document, error) {
-	rawBytes, err := io.ReadAll(io.LimitReader(r, MaxConfigBytes+1))
+func readBounded(source string, r io.Reader, maxBytes int64) ([]byte, error) {
+	limit := maxBytes
+	if limit < math.MaxInt64 {
+		limit++
+	}
+	rawBytes, err := io.ReadAll(io.LimitReader(r, limit))
 	if err != nil {
 		return nil, fmt.Errorf("%s: read: %w", source, err)
 	}
-	if len(rawBytes) > MaxConfigBytes {
+	if int64(len(rawBytes)) > maxBytes {
 		return nil, &ParseError{
 			Source:  source,
-			Message: fmt.Sprintf("config exceeds %d bytes", MaxConfigBytes),
+			Message: fmt.Sprintf("config exceeds %d bytes", maxBytes),
 			Err:     ErrTooLarge,
 		}
+	}
+	return rawBytes, nil
+}
+
+func parse(source string, r io.Reader, maxBytes int64) (*Document, error) {
+	rawBytes, err := readBounded(source, r, maxBytes)
+	if err != nil {
+		return nil, err
 	}
 	if !utf8.Valid(rawBytes) {
 		return nil, syntaxErr(source, 0, "", "configuration is not valid UTF-8")
 	}
 
-	rootTbl := &table{entries: make(map[string]*entry)}
-	doc := &Document{
-		source: source,
-		home:   home,
-		homeFn: homeFn,
-		tables: map[string]*table{"": rootTbl},
-	}
-
+	src := string(rawBytes)
 	p := parser{
-		doc:    doc,
-		curTbl: rootTbl,
-		sc:     lineScanner{rest: string(rawBytes)},
+		entries: make([]entry, 0, min(strings.Count(src, "="), 64)),
+		tables:  make([]tableSlot, 1, 1+min(strings.Count(src, "["), smallScopeThreshold)),
+		sc:      lineScanner{rest: src},
+		source:  source,
 	}
 
 	for rawLine, hasLF, ok := p.sc.next(); ok; rawLine, hasLF, ok = p.sc.next() {
@@ -96,32 +111,157 @@ func parse(source, home string, homeFn func() (string, error), r io.Reader) (*Do
 		}
 	}
 
-	return doc, nil
+	return p.finalize(), nil
+}
+
+func sortEntries(s []entry) {
+	if len(s) > smallScopeThreshold {
+		slices.SortFunc(s, func(a, b entry) int {
+			return cmp.Compare(a.key, b.key)
+		})
+		return
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i].key >= s[i-1].key {
+			continue
+		}
+		cur := s[i]
+		j := i
+		for j > 0 && cur.key < s[j-1].key {
+			s[j] = s[j-1]
+			j--
+		}
+		s[j] = cur
+	}
+}
+
+func sortSlots(s []tableSlot) {
+	if len(s) > smallScopeThreshold {
+		slices.SortFunc(s, func(a, b tableSlot) int {
+			return cmp.Compare(a.name, b.name)
+		})
+		return
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i].name >= s[i-1].name {
+			continue
+		}
+		cur := s[i]
+		j := i
+		for j > 0 && cur.name < s[j-1].name {
+			s[j] = s[j-1]
+			j--
+		}
+		s[j] = cur
+	}
+}
+
+func (p *parser) closeCurrentTable() {
+	if len(p.entries) > p.curStart {
+		ents := p.entries[p.curStart:]
+		sortEntries(ents)
+		p.tables[p.curIdx].entries = ents
+	}
+	if len(p.seenKeys) > 0 {
+		clear(p.seenKeys)
+	}
+}
+
+func (p *parser) finalize() *Document {
+	p.closeCurrentTable()
+
+	offset := 0
+	for i := range p.tables {
+		if n := len(p.tables[i].entries); n > 0 {
+			p.tables[i].entries = p.entries[offset : offset+n : offset+n]
+			offset += n
+		}
+	}
+	sortSlots(p.tables[1:])
+
+	return &Document{
+		tables: p.tables,
+		source: p.source,
+	}
+}
+
+func (p *parser) findTable(name string) int {
+	if p.tableIdx != nil {
+		if idx, ok := p.tableIdx[name]; ok {
+			return idx
+		}
+		return -1
+	}
+	for i := range p.tables {
+		if p.tables[i].name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func (p *parser) appendTable(tbl tableSlot) int {
+	idx := len(p.tables)
+	p.tables = append(p.tables, tbl)
+	if p.tableIdx != nil {
+		p.tableIdx[tbl.name] = idx
+	} else if len(p.tables) > smallScopeThreshold {
+		p.tableIdx = make(map[string]int, smallScopeThreshold*2)
+		for i := range p.tables {
+			p.tableIdx[p.tables[i].name] = i
+		}
+	}
+	return idx
+}
+
+func (p *parser) hasDupKey(key string) bool {
+	cur := p.entries[p.curStart:]
+	if len(cur) < smallScopeThreshold {
+		for i := range cur {
+			if cur[i].key == key {
+				return true
+			}
+		}
+		return false
+	}
+	if len(cur) == smallScopeThreshold {
+		if p.seenKeys == nil {
+			p.seenKeys = make(map[string]struct{}, smallScopeThreshold*2)
+		}
+		for i := range cur {
+			p.seenKeys[cur[i].key] = struct{}{}
+		}
+	}
+	if _, dup := p.seenKeys[key]; dup {
+		return true
+	}
+	p.seenKeys[key] = struct{}{}
+	return false
 }
 
 func (p *parser) addTable(line string) error {
 	lineNo := p.sc.lineNo
 	hdr, err := parseTableHeader(line)
 	if err != nil {
-		return syntaxErr(p.doc.source, lineNo, "", err.Error())
+		return syntaxErr(p.source, lineNo, "", err.Error())
 	}
+	p.closeCurrentTable()
+
 	if conflictKey := p.findKeyConflict(hdr); conflictKey != "" {
-		return syntaxErr(p.doc.source, lineNo, "", fmt.Sprintf("table [%s] conflicts with key %q", hdr, conflictKey))
+		return syntaxErr(p.source, lineNo, "", fmt.Sprintf("table [%s] conflicts with key %q", hdr, conflictKey))
 	}
-	if _, dup := p.doc.tables[hdr]; dup {
-		return syntaxErr(p.doc.source, lineNo, "", fmt.Sprintf("duplicate table header [%s]", hdr))
+	if p.findTable(hdr) >= 0 {
+		return syntaxErr(p.source, lineNo, "", fmt.Sprintf("duplicate table header [%s]", hdr))
 	}
 	_, p.curHasPriorSubtable = p.unopenedParents[hdr]
 	p.recordUnopenedAncestors(hdr)
 
-	tbl := &table{
-		entries:  make(map[string]*entry),
+	p.curStart = len(p.entries)
+	p.curIdx = p.appendTable(tableSlot{
+		name:     hdr,
 		line:     lineNo,
 		explicit: true,
-	}
-	p.doc.tables[hdr] = tbl
-	p.curTbl = tbl
-	p.curName = hdr
+	})
 	return nil
 }
 
@@ -136,10 +276,8 @@ func (p *parser) findKeyConflict(hdr string) string {
 		if parent != "" {
 			seg = prefix[len(parent)+1:]
 		}
-		if tbl, ok := p.doc.tables[parent]; ok {
-			if _, exists := tbl.entries[seg]; exists {
-				return prefix
-			}
+		if idx := p.findTable(parent); idx >= 0 && searchEntries(p.tables[idx].entries, seg) != nil {
+			return prefix
 		}
 		parent = prefix
 	}
@@ -150,7 +288,7 @@ func (p *parser) recordUnopenedAncestors(hdr string) {
 	for i := range len(hdr) {
 		if hdr[i] == '.' {
 			anc := hdr[:i]
-			if _, opened := p.doc.tables[anc]; !opened {
+			if p.findTable(anc) < 0 {
 				if p.unopenedParents == nil {
 					p.unopenedParents = make(map[string]struct{})
 				}
@@ -164,25 +302,27 @@ func (p *parser) hasSubtableConflict(key string) (string, bool) {
 	if !p.curHasPriorSubtable {
 		return "", false
 	}
-	scope := p.curName + "." + key
-	_, inTables := p.doc.tables[scope]
+	scope := p.tables[p.curIdx].name + "." + key
+	if p.findTable(scope) >= 0 {
+		return scope, true
+	}
 	_, inParents := p.unopenedParents[scope]
-	return scope, inTables || inParents
+	return scope, inParents
 }
 
 func (p *parser) parseKeyValue(line string) error {
 	lineNo := p.sc.lineNo
 	rawKey, rawVal, hasEq := strings.Cut(line, "=")
 	if !hasEq || rawKey == "" {
-		return syntaxErr(p.doc.source, lineNo, "", fmt.Sprintf("expected key = value, got %q", line))
+		return syntaxErr(p.source, lineNo, "", fmt.Sprintf("expected key = value, got %q", line))
 	}
 	key := trimWS(rawKey)
 	valRaw := trimWS(rawVal)
 	if !isValidBareKey(key) {
-		return syntaxErr(p.doc.source, lineNo, "", fmt.Sprintf("invalid key %q", key))
+		return syntaxErr(p.source, lineNo, "", fmt.Sprintf("invalid key %q", key))
 	}
 	if valRaw == "" {
-		return syntaxErr(p.doc.source, lineNo, key, "missing value")
+		return syntaxErr(p.source, lineNo, key, "missing value")
 	}
 
 	if strings.HasPrefix(valRaw, "[") {
@@ -195,18 +335,18 @@ func (p *parser) parseKeyValue(line string) error {
 		}
 	}
 
-	if _, dup := p.curTbl.entries[key]; dup {
-		return syntaxErr(p.doc.source, lineNo, "", fmt.Sprintf("duplicate key %q", key))
+	if p.hasDupKey(key) {
+		return syntaxErr(p.source, lineNo, "", fmt.Sprintf("duplicate key %q", key))
 	}
 	if scope, conflict := p.hasSubtableConflict(key); conflict {
-		return syntaxErr(p.doc.source, lineNo, key, fmt.Sprintf("key %q conflicts with table [%s]", scope, scope))
+		return syntaxErr(p.source, lineNo, key, fmt.Sprintf("key %q conflicts with table [%s]", scope, scope))
 	}
 
-	ent, vErr := parseValue(lineNo, valRaw)
+	ent, vErr := parseValue(lineNo, key, valRaw)
 	if vErr != nil {
-		return syntaxErr(p.doc.source, lineNo, key, vErr.Error())
+		return syntaxErr(p.source, lineNo, key, vErr.Error())
 	}
-	p.curTbl.entries[key] = ent
+	p.entries = append(p.entries, ent)
 	return nil
 }
 
@@ -216,11 +356,11 @@ func (p *parser) collectMultilineArray(startLine int, key, initial string, depth
 	for {
 		rawLine, hasLF, ok := p.sc.next()
 		if !ok {
-			return "", syntaxErr(p.doc.source, startLine, key, "unclosed array")
+			return "", syntaxErr(p.source, startLine, key, "unclosed array")
 		}
 		cleaned, cErr := stripComment(rawLine, hasLF)
 		if cErr != nil {
-			return "", syntaxErr(p.doc.source, p.sc.lineNo, "", cErr.Error())
+			return "", syntaxErr(p.source, p.sc.lineNo, "", cErr.Error())
 		}
 		next := trimWS(cleaned)
 		if next == "" {
@@ -244,7 +384,7 @@ func parseTableHeader(line string) (string, error) {
 	if inner == "" {
 		return "", errors.New("empty table header")
 	}
-	hasWS := strings.ContainsAny(inner, " \t")
+	hasWS := strings.IndexByte(inner, ' ') >= 0 || strings.IndexByte(inner, '\t') >= 0
 	var buf strings.Builder
 	if hasWS {
 		buf.Grow(len(inner))
@@ -272,34 +412,34 @@ func parseTableHeader(line string) (string, error) {
 	return inner, nil
 }
 
-func parseValue(line int, raw string) (*entry, error) {
+func parseValue(line int, key, raw string) (entry, error) {
 	switch raw[0] {
 	case 't', 'f':
 		if raw == "true" || raw == "false" {
-			return &entry{line: line, kind: kindBool, boolVal: raw == "true"}, nil
+			return entry{key: key, line: line, kind: kindBool, boolVal: raw == "true"}, nil
 		}
 	case '[':
 		if raw[len(raw)-1] == ']' {
 			items, err := parseStringArray(raw[1 : len(raw)-1])
 			if err != nil {
-				return nil, err
+				return entry{}, err
 			}
-			return &entry{line: line, kind: kindStrSlice, sliceVal: items}, nil
+			return entry{sliceVal: items, key: key, line: line, kind: kindStrSlice}, nil
 		}
 	case '"', '\'':
 		if len(raw) >= 2 && raw[len(raw)-1] == raw[0] {
 			str, err := parseQuoted(raw)
 			if err != nil {
-				return nil, err
+				return entry{}, err
 			}
-			return &entry{line: line, kind: kindStr, strVal: str}, nil
+			return entry{key: key, strVal: str, line: line, kind: kindStr}, nil
 		}
 	default:
 		if n, ok := parseIntValue(raw); ok {
-			return &entry{line: line, kind: kindInt, intVal: n}, nil
+			return entry{key: key, line: line, intVal: n, kind: kindInt}, nil
 		}
 	}
-	return nil, fmt.Errorf("unsupported TOML literal %s", raw)
+	return entry{}, fmt.Errorf("unsupported TOML literal %s", raw)
 }
 
 func parseIntValue(raw string) (int64, bool) {
@@ -512,7 +652,15 @@ func isControlByte(ch byte) bool {
 }
 
 func trimWS(s string) string {
-	return strings.Trim(s, " \t")
+	start := 0
+	for start < len(s) && (s[start] == ' ' || s[start] == '\t') {
+		start++
+	}
+	end := len(s)
+	for end > start && (s[end-1] == ' ' || s[end-1] == '\t') {
+		end--
+	}
+	return s[start:end]
 }
 
 func isValidBareKey(s string) bool {
