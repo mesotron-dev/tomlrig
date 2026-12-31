@@ -64,7 +64,11 @@ func (d *Document) Root() Table {
 // Table returns the [Table] for the named explicit [header] and marks it
 // consumed. The boolean result reports whether an explicit [name] header exists
 // in d; defining [parent.child] does not implicitly create [parent], and
-// Table("") always reports false without marking the root table consumed.
+// Table("") reports false without marking the root table consumed.
+//
+// When the table is absent, the returned Table is empty and bound to d:
+// optional accessors return their fallbacks, and Required* accessors record
+// [ErrMissingRequired] scoped to name.
 func (d *Document) Table(name string) (Table, bool) {
 	tbl, ok := d.findExplicit(name)
 	if !ok {

@@ -52,6 +52,15 @@ func resolveOptions(opts []Option) (parseOptions, error) {
 }
 
 // Open reads and parses the TOML file at path without directory confinement.
+// Use Open only for paths explicitly trusted by the caller (such as a CLI flag
+// or fixed system path); when opening relative or untrusted filenames within a
+// directory tree, open the directory with [os.OpenRoot] and pass root.FS() to
+// [OpenFS].
+//
+// Invalid options return an error matching [ErrConfig] before opening path.
+// Filesystem open errors are returned directly, and read errors are wrapped
+// with path; neither matches [ErrConfig], [ErrSyntax], or [ErrTooLarge].
+// Syntax and size-limit failures return [*ParseError].
 func Open(path string, opts ...Option) (*Document, error) {
 	cfg, err := resolveOptions(opts)
 	if err != nil {
