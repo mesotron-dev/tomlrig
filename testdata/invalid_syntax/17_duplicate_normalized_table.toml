@@ -1,0 +1,5 @@
+[profiles.prod]
+upstream = "10.0.0.1:8080"
+
+[ profiles . prod ]
+upstream = "10.0.0.2:8080"

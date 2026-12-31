@@ -1,0 +1,22 @@
+# Explicit empty tables, out-of-order subtables, implicit parents, and dynamic maps.
+root_key = "top"
+
+[empty_table]
+
+[profiles.prod]
+upstream = "10.0.0.1:8080"
+tls = true
+
+[profiles]
+active = "prod"
+
+[  spaced  .  header  ]
+mode = "normalized-spaces"
+
+[implicit.deep.leaf]
+weight = 10
+
+[env]
+APP_ENV = "production"
+LOG_FORMAT = "json"
+TZ = "UTC"

@@ -1,0 +1,5 @@
+[storage]
+spool = "/var/spool/mesotron"
+
+[storage.spool]
+max_mb = 512

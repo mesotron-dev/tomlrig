@@ -1,0 +1,21 @@
+# Scalar types, bare-key character classes, escapes, and int64 extremes (20 keys).
+app_Name-01 = "mesotron-forge" # inline comment with 'single' quotes
+0123 = "numeric-bare-key"
+_leading_underscore = "ok"
+empty_basic = ""
+empty_literal = ''
+utf8_direct = "é Ω 🚀"
+all_escapes = "\b\t\n\f\r\"\\\u00e9\u03A9\U0001F680"
+hash_in_basic = "fragment # not a comment"
+literal_raw = 'C:\var\lib\mesotron\bin # raw backslash and hash'
+quotes_in_literal = 'contains "double" quotes'
+flag_true = true
+flag_false = false
+zero = 0
+pos_zero = +0
+neg_zero = -0
+pos_signed = +42
+neg_signed = -42
+underscored_int = 1_000_000
+max_i64 = 9_223_372_036_854_775_807
+min_i64 = -9_223_372_036_854_775_808

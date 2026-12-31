@@ -1,0 +1,17 @@
+# Single-line and multi-line string arrays with embedded delimiters and comments.
+empty_arr = []
+spaced_empty_arr = [     ]
+single_no_trailing = ["alpha", 'beta']
+single_trailing_comma = ["alpha", 'beta',]
+delimiters_in_elems = ["a,b", "[brackets]", 'literal # hash', "escaped \" quote"]
+multiline_arr = [
+  # leading comment inside array
+  "first",
+
+  'second', # inline comment after comma
+  "third\nline" # comment without trailing comma
+]
+multiline_trailing = [
+  "one",
+  "two", # trailing comma before closing bracket
+]
